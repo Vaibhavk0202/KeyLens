@@ -1,0 +1,9 @@
+# Shell scripts keep LF line endings even when checked out on Windows: bash fails on a stray \r.
+*.sh    text eol=lf
+gradlew text eol=lf
+
+# Windows batch files need CRLF.
+*.bat   text eol=crlf
+
+# Never touch binary files.
+*.jar   binary
