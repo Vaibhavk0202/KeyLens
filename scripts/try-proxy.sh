@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Starts Redis (or phase 1's toy server if redis-server isn't installed), puts the proxy in front of
-# it, sends a few commands through the proxy, then stops both. The proxy prints its latency table.
+# it, sends a few commands and then a scripted workload through the proxy, reads the proxy's stats
+# API, then stops both. The proxy prints its tables, which match the workload's own count.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 UPSTREAM_PORT="${UPSTREAM_PORT:-6382}"
 PROXY_PORT="${PROXY_PORT:-6392}"
+API_PORT="${API_PORT:-9392}"
 JAR=build/libs/keylens.jar
 
 ./gradlew -q jar
@@ -17,7 +19,7 @@ else
   java -jar "$JAR" --port "$UPSTREAM_PORT" >/dev/null &
 fi
 upstream=$!
-java -jar "$JAR" proxy --port "$PROXY_PORT" --upstream "127.0.0.1:$UPSTREAM_PORT" &
+java -jar "$JAR" proxy --port "$PROXY_PORT" --upstream "127.0.0.1:$UPSTREAM_PORT" --api "127.0.0.1:$API_PORT" &
 proxy=$!
 trap 'kill "$proxy" "$upstream" 2>/dev/null' EXIT
 
@@ -52,5 +54,17 @@ run INCR visits
 run GET missing
 run FLY to the moon
 
-kill -TERM "$proxy" # like Ctrl+C: the proxy prints its summary, then exits
+echo
+echo "> java -jar $JAR workload -p $PROXY_PORT --requests 5000"
+java -jar "$JAR" workload -p "$PROXY_PORT" --requests 5000
+
+if command -v curl >/dev/null; then
+  echo
+  echo "> curl -s http://127.0.0.1:$API_PORT/api/overview"
+  curl -s --noproxy '*' "http://127.0.0.1:$API_PORT/api/overview"
+  echo
+fi
+
+echo
+kill -TERM "$proxy" # like Ctrl+C: the proxy prints its tables, then exits
 wait "$proxy" || true

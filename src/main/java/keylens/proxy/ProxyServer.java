@@ -14,6 +14,10 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Iterator;
 import java.util.List;
+import keylens.analytics.Analytics;
+import keylens.analytics.CommandTable;
+import keylens.analytics.PassThroughReason;
+import keylens.analytics.Snapshot;
 import keylens.resp.RequestFramer;
 
 /**
@@ -22,7 +26,8 @@ import keylens.resp.RequestFramer;
  * are forwarded exactly as they arrive; the proxy only frames them to time each request.
  *
  * <p>The loop is the same shape as phase 1's server, with two sockets per client instead of one.
- * See {@link ProxySession} for what happens on each.
+ * See {@link ProxySession} for what happens on each. Counting happens on another thread, in
+ * {@link Analytics}, which the loop feeds without ever waiting for it.
  */
 public final class ProxyServer implements Closeable {
 
@@ -32,9 +37,8 @@ public final class ProxyServer implements Closeable {
     private final ServerSocketChannel listener;
     private final InetSocketAddress upstream;
     private final PrintStream log;
-    private final long reportEveryNanos;
-    private final CommandTable commands = new CommandTable();
-    private final ProxyStats stats = new ProxyStats(commands);
+    private final Analytics analytics;
+    private final CommandTable commands;
     // For each command id, why it stops one-reply-per-request matching, or null if it doesn't.
     private final PassThroughReason[] passThroughCommands = new PassThroughReason[CommandTable.MAX_COMMANDS];
     private final int clientCommand;
@@ -42,13 +46,25 @@ public final class ProxyServer implements Closeable {
     private volatile boolean running = true;
 
     /**
-     * @param reportEvery how often to print a line of recent latency, or {@link Duration#ZERO} for never
+     * A proxy that counts every request.
+     *
+     * @param reportEvery how often to print a line about recent traffic, or {@link Duration#ZERO} for never
      */
     public ProxyServer(InetSocketAddress address, InetSocketAddress upstream, PrintStream log, Duration reportEvery)
             throws IOException {
+        this(address, upstream, log, reportEvery, true);
+    }
+
+    /**
+     * @param analyticsOn false to forward and time requests without handing them to the analytics
+     *     thread, which only makes sense to measure what that costs
+     */
+    public ProxyServer(InetSocketAddress address, InetSocketAddress upstream, PrintStream log, Duration reportEvery,
+            boolean analyticsOn) throws IOException {
         this.upstream = upstream;
         this.log = log;
-        this.reportEveryNanos = reportEvery.toNanos();
+        this.analytics = Analytics.start(log, reportEvery, analyticsOn);
+        this.commands = analytics.commands();
         for (String command : List.of("SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE")) {
             passThroughCommands[commands.idOf(command)] = PassThroughReason.PUB_SUB;
         }
@@ -57,12 +73,17 @@ public final class ProxyServer implements Closeable {
         passThroughCommands[commands.idOf("PSYNC")] = PassThroughReason.REPLICATION;
         clientCommand = commands.idOf("CLIENT");
 
-        selector = Selector.open();
-        listener = ServerSocketChannel.open();
-        listener.setOption(StandardSocketOptions.SO_REUSEADDR, true);
-        listener.bind(address, 511);
-        listener.configureBlocking(false);
-        listener.register(selector, SelectionKey.OP_ACCEPT);
+        try {
+            selector = Selector.open();
+            listener = ServerSocketChannel.open();
+            listener.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+            listener.bind(address, 511);
+            listener.configureBlocking(false);
+            listener.register(selector, SelectionKey.OP_ACCEPT);
+        } catch (IOException e) {
+            analytics.close(); // for example, the port is taken
+            throw e;
+        }
     }
 
     /** The port actually bound, which matters when the proxy was started on port 0. */
@@ -70,21 +91,24 @@ public final class ProxyServer implements Closeable {
         return ((InetSocketAddress) listener.getLocalAddress()).getPort();
     }
 
-    /** What the proxy has measured. Read it from another thread only after {@link #run()} has returned. */
-    public ProxyStats stats() {
-        return stats;
+    /** The counting side, for the stats API. */
+    public Analytics analytics() {
+        return analytics;
+    }
+
+    /**
+     * Everything measured so far, including every request whose reply has reached its app. Safe
+     * to call from any thread, while the proxy runs or after it stopped.
+     */
+    public Snapshot snapshot() {
+        return analytics.snapshot();
     }
 
     /** Runs the event loop on the calling thread until {@link #close()} is called. */
     public void run() throws IOException {
         try {
-            long nextReport = System.nanoTime() + reportEveryNanos;
             while (running) {
-                if (reportEveryNanos > 0) {
-                    selector.select(Math.max(1, (nextReport - System.nanoTime()) / 1_000_000));
-                } else {
-                    selector.select();
-                }
+                selector.select();
                 Iterator<SelectionKey> keys = selector.selectedKeys().iterator();
                 while (keys.hasNext()) {
                     SelectionKey key = keys.next();
@@ -96,16 +120,13 @@ public final class ProxyServer implements Closeable {
                         ((ProxySession) key.attachment()).handle(key);
                     }
                 }
-                if (reportEveryNanos > 0 && System.nanoTime() - nextReport >= 0) {
-                    stats.printInterval(log);
-                    nextReport = System.nanoTime() + reportEveryNanos;
-                }
             }
         } finally {
             for (SelectionKey key : selector.keys()) {
                 closeQuietly(key.channel());
             }
             selector.close();
+            analytics.close(); // snapshot() still counts whatever is left
         }
     }
 
@@ -173,7 +194,7 @@ public final class ProxyServer implements Closeable {
                 toRedis = SocketChannel.open();
                 toRedis.configureBlocking(false);
                 toRedis.setOption(StandardSocketOptions.TCP_NODELAY, true);
-                new ProxySession(this, stats, client, toRedis).start(selector);
+                new ProxySession(this, analytics.connections(), analytics.ring(), client, toRedis).start(selector);
             } catch (IOException e) {
                 closeQuietly(client);
                 if (toRedis != null) closeQuietly(toRedis);

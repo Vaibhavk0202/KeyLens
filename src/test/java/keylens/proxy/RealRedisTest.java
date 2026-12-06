@@ -24,13 +24,17 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import keylens.analytics.PassThroughReason;
+import keylens.analytics.Snapshot;
+import keylens.bench.Workload;
 import keylens.testing.Background;
 import keylens.testing.RawClient;
 
 /**
  * The phase 2 check: every command gives the same reply, byte for byte, directly and through the
- * proxy. Runs against a private redis-server that the test starts, and is skipped where
- * redis-server isn't installed (on Windows, run it inside WSL).
+ * proxy. And the phase 3 check: hits and misses per key pattern match a count made by hand.
+ * Runs against a private redis-server that the test starts, and is skipped where redis-server
+ * isn't installed (on Windows, run it inside WSL).
  */
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class RealRedisTest {
@@ -200,7 +204,7 @@ class RealRedisTest {
         for (int i = 0; i < CORPUS.size(); i++) {
             assertEquals(direct.get(i), proxied.get(i), String.join(" ", CORPUS.get(i)));
         }
-        ProxyStats stats = stop();
+        Snapshot stats = stop();
         assertEquals(CORPUS.size(), stats.replies());
         assertNeverStoppedTiming(stats);
     }
@@ -217,7 +221,7 @@ class RealRedisTest {
                 assertEquals(direct.get(i), client.reply(), String.join(" ", CORPUS.get(i)));
             }
         }
-        ProxyStats stats = stop();
+        Snapshot stats = stop();
         assertEquals(CORPUS.size(), stats.replies());
         assertNeverStoppedTiming(stats);
     }
@@ -232,7 +236,7 @@ class RealRedisTest {
             assertEquals(direct.get(i), proxied.get(i), "RESP3 reply " + i);
         }
         assertTrue(proxied.contains(">2\r\n$10\r\ninvalidate\r\n*1\r\n$7\r\ntracked\r\n"), "the invalidation push arrived");
-        ProxyStats stats = stop();
+        Snapshot stats = stop();
         assertEquals(2, stats.pushes(), "DEBUG PROTOCOL push, and the invalidation");
         // HELLO, the corpus, DEBUG PROTOCOL push, CLIENT TRACKING, GET and PING, plus the other connection's two SETs
         assertEquals(1 + RESP3_CORPUS.size() + 4 + 2, stats.replies(), "every request on both connections was timed");
@@ -248,10 +252,10 @@ class RealRedisTest {
             assertEquals("*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n", subscriber.reply());
             assertEquals("*2\r\n$4\r\npong\r\n$0\r\n\r\n", subscriber.call("PING"), "PING while subscribed");
         }
-        ProxyStats stats = stop();
-        assertEquals(1, stats.passThroughConnections(PassThroughReason.PUB_SUB));
-        assertEquals(1, stats.replies("PING"), "only the PING before SUBSCRIBE was timed");
-        assertEquals(1, stats.replies("PUBLISH"));
+        Snapshot stats = stop();
+        assertEquals(1, stats.passThrough(PassThroughReason.PUB_SUB));
+        assertEquals(1, stats.command("PING").replies(), "only the PING before SUBSCRIBE was timed");
+        assertEquals(1, stats.command("PUBLISH").replies());
     }
 
     @Test
@@ -263,7 +267,7 @@ class RealRedisTest {
             assertEquals("+OK\r\n", client.reply(), "only CLIENT REPLY ON answers");
             assertEquals("$1\r\n1\r\n", client.call("GET", "quiet"));
         }
-        assertEquals(1, stop().passThroughConnections(PassThroughReason.CLIENT_REPLY));
+        assertEquals(1, stop().passThrough(PassThroughReason.CLIENT_REPLY));
     }
 
     @Test
@@ -274,7 +278,7 @@ class RealRedisTest {
             String line = monitor.reply();
             assertTrue(line.startsWith("+") && line.endsWith("\"SET\" \"watched\" \"1\"\r\n"), line);
         }
-        assertEquals(1, stop().passThroughConnections(PassThroughReason.MONITOR));
+        assertEquals(1, stop().passThrough(PassThroughReason.MONITOR));
     }
 
     @Test
@@ -285,9 +289,65 @@ class RealRedisTest {
             assertEquals(":1\r\n", pusher.call("RPUSH", "jobs", "job-1"));
             assertEquals("*2\r\n$4\r\njobs\r\n$5\r\njob-1\r\n", waiter.reply());
         }
-        ProxyStats stats = stop();
-        assertEquals(1, stats.replies("BLPOP"));
-        assertTrue(stats.maxNanos("BLPOP") >= TimeUnit.MILLISECONDS.toNanos(190), "BLPOP's time includes the wait");
+        Snapshot stats = stop();
+        assertEquals(1, stats.command("BLPOP").replies());
+        assertTrue(stats.command("BLPOP").maxNanos() >= TimeUnit.MILLISECONDS.toNanos(190), "BLPOP's time includes the wait");
+        assertTrue(stats.pattern("jobs").maxNanos() >= TimeUnit.MILLISECONDS.toNanos(190), "and so does its key pattern's");
+    }
+
+    @Test
+    void countsHitsAndMissesPerKeyPatternLikeAHandCount() throws Exception {
+        try (RawClient client = new RawClient(proxy.port())) {
+            client.call("SET", "user:1:name", "alice");
+            client.call("SET", "user:3:name", "carol");
+            client.call("GET", "user:1:name"); // hit
+            client.call("GET", "user:2:name"); // miss: nil
+            client.call("MGET", "user:1:name", "user:2:name", "user:3:name"); // 2 hits, 1 miss, under the first key
+            client.call("HSET", "product:7", "title", "lamp", "price", "20");
+            client.call("HGETALL", "product:7"); // hit
+            client.call("HGETALL", "product:8"); // miss: empty
+            client.call("HGET", "product:7", "title"); // hit
+            client.call("HGET", "product:7", "colour"); // miss
+            client.call("HMGET", "product:7", "title", "colour", "price"); // 2 hits, 1 miss
+            client.call("GET", "product:7"); // WRONGTYPE: an error, neither hit nor miss
+            client.call("RPUSH", "feed:42", "a", "b");
+            client.call("LRANGE", "feed:42", "0", "-1"); // hit
+            client.call("LRANGE", "feed:43", "0", "-1"); // miss: empty
+            client.call("SMEMBERS", "tags:9"); // miss: empty
+            client.call("ZSCORE", "board:week-49", "alice"); // miss: nil
+        }
+        Snapshot stats = stop();
+        assertCounts(stats, "user:{id}:name", 5, 5, 3, 2, 0);
+        assertCounts(stats, "product:{id}", 7, 7, 4, 3, 1);
+        assertCounts(stats, "feed:{id}", 3, 2, 1, 1, 0);
+        assertCounts(stats, "tags:{id}", 1, 1, 0, 1, 0);
+        assertCounts(stats, "board:week-{id}", 1, 1, 0, 1, 0);
+    }
+
+    @Test
+    void countsMissesTheSameWayInResp3() throws Exception {
+        try (RawClient client = new RawClient(proxy.port())) {
+            client.call("HELLO", "3");
+            client.call("SET", "user:1:name", "alice");
+            client.call("GET", "user:2:name"); // miss: RESP3's _
+            client.call("MGET", "user:1:name", "user:2:name"); // 1 hit, 1 miss: _ inside the array
+            client.call("HGETALL", "product:8"); // miss: an empty map
+            client.call("HSET", "product:7", "title", "lamp");
+            client.call("HGETALL", "product:7"); // hit: a map of one pair
+        }
+        Snapshot stats = stop();
+        assertCounts(stats, "user:{id}:name", 3, 3, 1, 2, 0);
+        assertCounts(stats, "product:{id}", 3, 2, 1, 1, 0);
+    }
+
+    @Test
+    void scriptedWorkloadMatchesTheClientsOwnCount() throws Exception {
+        List<Workload.Tally> tallies = Workload.run("127.0.0.1", proxy.port(), 5_000, 3);
+        Snapshot stats = stop();
+        assertEquals(0, stats.recordsDropped());
+        for (Workload.Tally tally : tallies) {
+            assertCounts(stats, tally.pattern(), tally.requests(), tally.reads(), tally.hits(), tally.misses(), 0);
+        }
     }
 
     @Test
@@ -330,18 +390,25 @@ class RealRedisTest {
         }
     }
 
-    private ProxyStats stop() throws InterruptedException {
-        if (proxy != null) {
-            proxy.close();
-            proxyLoop.join(5_000);
-        }
-        return proxy.stats();
+    // Stops the proxy and returns everything it counted.
+    private Snapshot stop() throws InterruptedException {
+        if (proxy == null) return null; // starting it failed
+        proxy.close();
+        proxyLoop.join(5_000);
+        return proxy.snapshot();
     }
 
-    private static void assertNeverStoppedTiming(ProxyStats stats) {
+    private static void assertNeverStoppedTiming(Snapshot stats) {
         for (PassThroughReason reason : PassThroughReason.values()) {
-            assertEquals(0, stats.passThroughConnections(reason), reason.description());
+            assertEquals(0, stats.passThrough(reason), reason.description());
         }
+    }
+
+    private static void assertCounts(Snapshot stats, String pattern, long requests, long reads, long hits, long misses, long errors) {
+        Snapshot.PatternRow row = stats.pattern(pattern);
+        assertEquals(List.of(requests, reads, hits, misses, errors),
+                List.of(row.requests(), row.reads(), row.hits(), row.misses(), row.errors()),
+                pattern + ": requests, reads, hits, misses, errors");
     }
 
     private static boolean onPath(String program) {

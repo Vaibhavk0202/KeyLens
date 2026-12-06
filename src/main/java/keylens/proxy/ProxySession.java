@@ -7,6 +7,11 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import keylens.analytics.CommandTable;
+import keylens.analytics.ConnectionCounters;
+import keylens.analytics.PassThroughReason;
+import keylens.analytics.RecordRing;
+import keylens.analytics.RequestRecord;
 import keylens.resp.ReplyFramer;
 import keylens.resp.RequestFramer;
 
@@ -19,7 +24,8 @@ import keylens.resp.RequestFramer;
  * instead of buffering without limit: memory per connection stays at two buffers.
  *
  * <p>Timing: each complete request goes into a FIFO with the time it arrived. Redis answers a
- * connection's requests in order, so each complete reply belongs to the oldest entry.
+ * connection's requests in order, so each complete reply belongs to the oldest entry. The pair
+ * then becomes one record in the analytics ring; all the counting happens on that other thread.
  */
 final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener {
 
@@ -28,7 +34,8 @@ final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener
     private static final int MAX_OWED_ERRORS = 1024;
 
     private final ProxyServer server;
-    private final ProxyStats stats;
+    private final ConnectionCounters counters;
+    private final RecordRing records; // null when analytics recording is off
     private final SocketChannel client;
     private final SocketChannel redis;
     private SelectionKey clientKey;
@@ -55,16 +62,17 @@ final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener
     private byte[] unreachableReply;   // set when Redis can't be reached: what each request gets instead
     private int owedErrors;
 
-    ProxySession(ProxyServer server, ProxyStats stats, SocketChannel client, SocketChannel redis) {
+    ProxySession(ProxyServer server, ConnectionCounters counters, RecordRing records, SocketChannel client, SocketChannel redis) {
         this.server = server;
-        this.stats = stats;
+        this.counters = counters;
+        this.records = records;
         this.client = client;
         this.redis = redis;
     }
 
     void start(Selector selector) throws IOException {
         clientKey = client.register(selector, 0, this);
-        stats.connectionOpened();
+        counters.connectionOpened();
         try {
             connected = redis.connect(server.upstream());
             redisKey = redis.register(selector, 0, this);
@@ -99,31 +107,54 @@ final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener
             return;
         }
         if (stopTimingSoon) return;
-        int command = request.truncated(0) ? CommandTable.OTHER : server.commands().idOf(request.captured(0), request.capturedLength(0));
+        CommandTable commands = server.commands();
+        int command = request.truncated(0) ? CommandTable.OTHER : commands.idOf(request.captured(0), request.capturedLength(0));
         PassThroughReason reason = server.passThroughReason(command, request);
         if (reason != null) {
             stopTiming(reason);
-        } else if (!inFlight.add(batchNanos, command)) {
-            stopTiming(PassThroughReason.TOO_MANY_IN_FLIGHT);
+            return;
         }
+        int keyArgument = records == null ? 0 : commands.keyArgument(command);
+        boolean added;
+        if (keyArgument > 0 && keyArgument < request.argCount()) {
+            int flags = RequestRecord.HAS_KEY | (request.truncated(keyArgument) ? RequestRecord.KEY_TRUNCATED : 0);
+            added = inFlight.add(batchNanos, command, request.requestBytes(), request.captured(keyArgument),
+                    request.capturedLength(keyArgument), flags);
+        } else {
+            added = inFlight.add(batchNanos, command, request.requestBytes(), null, 0, 0);
+        }
+        if (!added) stopTiming(PassThroughReason.TOO_MANY_IN_FLIGHT);
     }
 
     @Override
     public void onReply(ReplyFramer reply) {
         if (reply.isPush()) {
-            stats.push(); // RESP3 pushes answer no request
+            counters.push(); // RESP3 pushes answer no request
             return;
         }
         if (inFlight.isEmpty()) {
             stopTiming(PassThroughReason.UNEXPECTED_REPLY); // the queue is empty, so this stops at once
             return;
         }
-        stats.reply(inFlight.oldestCommand(), batchNanos - inFlight.oldestStart(), reply.isError());
+        if (records != null) record(reply);
         inFlight.removeOldest();
         if (stopTimingSoon && inFlight.isEmpty()) {
             timing = false;
             replies.stop(); // what follows can't be matched to requests
         }
+    }
+
+    // Hands the oldest request and its reply to the analytics thread. Never waits: if the ring is
+    // full, the record is dropped, and the ring counts it.
+    private void record(ReplyFramer reply) {
+        int at = records.claim();
+        if (at < 0) return;
+        byte[] buffer = records.buffer();
+        int flags = inFlight.oldestKeyFlags() | (reply.isError() ? RequestRecord.ERROR : 0) | (reply.isNull() ? RequestRecord.NIL : 0);
+        RequestRecord.write(buffer, at, batchNanos, batchNanos - inFlight.oldestStart(), reply.size(), inFlight.oldestCommand(),
+                inFlight.oldestRequestBytes(), reply.length(), reply.nilItems(), reply.type(), flags, inFlight.oldestKeyLength());
+        inFlight.copyOldestKey(buffer, at + RequestRecord.KEY);
+        records.publish();
     }
 
     private void finishConnect() throws IOException {
@@ -225,7 +256,7 @@ final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener
     private void stopTiming(PassThroughReason reason) {
         if (stopTimingSoon) return;
         stopTimingSoon = true;
-        stats.passThrough(reason);
+        counters.passThrough(reason);
         if (inFlight.isEmpty()) {
             timing = false;
             replies.stop();
@@ -273,6 +304,6 @@ final class ProxySession implements RequestFramer.Listener, ReplyFramer.Listener
         if (redisKey != null) redisKey.cancel();
         ProxyServer.closeQuietly(client);
         ProxyServer.closeQuietly(redis);
-        stats.connectionClosed();
+        counters.connectionClosed();
     }
 }

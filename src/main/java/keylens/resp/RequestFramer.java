@@ -46,17 +46,24 @@ public final class RequestFramer {
     private final int[] capturedLength = new int[CAPTURED_ARGS];
     private final long[] fullLength = new long[CAPTURED_ARGS];
 
+    private long streamOffset;   // bytes fed so far, over all calls
+    private long requestStart;   // stream offset where the current request began
+    private long requestBytes;   // size of the request just completed
+
     /**
      * Scans the bytes in {@code buffer} from index {@code from} to {@code to} (exclusive), which
      * continue the stream where the last call stopped. Calls {@code listener} for each request
      * that ends in them. The buffer's position and limit are not used or changed.
      */
     public void feed(ByteBuffer buffer, int from, int to, Listener listener) {
+        long base = streamOffset - from; // stream offset of buffer index 0
+        streamOffset += to - from;
         int i = from;
         while (i < to) {
             switch (state) {
                 case START -> {
                     clearArgs();
+                    requestStart = base + i;
                     if (buffer.get(i) == '*') {
                         startNumber();
                         state = State.COUNT;
@@ -141,6 +148,7 @@ public final class RequestFramer {
                         argIndex++;
                         if (--argsLeft == 0) {
                             state = State.START;
+                            requestBytes = base + i - requestStart;
                             listener.onRequest(this);
                         } else {
                             state = State.BULK_PREFIX;
@@ -151,6 +159,7 @@ public final class RequestFramer {
                     byte b = buffer.get(i++);
                     if (b == '\n') {
                         state = State.START;
+                        requestBytes = base + i - requestStart;
                         if (argCount > 0) listener.onRequest(this); // a blank line is not a request
                     } else if (b == ' ' || b == '\t' || b == '\r' || b == 0x0b || b == 0x0c) {
                         inWord = false;
@@ -176,6 +185,11 @@ public final class RequestFramer {
     /** Arguments in the request just completed. */
     public long argCount() {
         return argCount;
+    }
+
+    /** Size in bytes of the request just completed, however many reads it arrived in. */
+    public long requestBytes() {
+        return requestBytes;
     }
 
     /** How many bytes of argument {@code index} were kept (at most {@link #CAPTURE_LIMIT}). */

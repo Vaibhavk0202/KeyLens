@@ -13,10 +13,12 @@ import keylens.testing.RawClient;
 
 class RequestFramerTest {
 
-    private static final String PIPELINE = "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
-            + "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$12\r\nhello\r\nworld\r\n" // a value may contain CRLF
-            + "PING\r\n"
-            + "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n";
+    private static final List<String> REQUESTS = List.of(
+            "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+            "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$12\r\nhello\r\nworld\r\n", // a value may contain CRLF
+            "PING\r\n",
+            "*2\r\n$4\r\nECHO\r\n$0\r\n\r\n");
+    private static final String PIPELINE = String.join("", REQUESTS);
 
     private RequestFramer framer = new RequestFramer();
     private final List<String> seen = new ArrayList<>();
@@ -44,6 +46,35 @@ class RequestFramerTest {
             framer.feed(ByteBuffer.wrap(bytes), i, i + 1, this::record); // one byte at a time
         }
         assertEquals(List.of("GET k", "SET k hello\r\nworld", "PING", "ECHO "), seen);
+    }
+
+    @Test
+    void measuresEachRequestWhereverTheReadsAreCut() {
+        List<Long> expected = REQUESTS.stream().map(request -> (long) request.length()).toList();
+        byte[] bytes = PIPELINE.getBytes(StandardCharsets.ISO_8859_1);
+        for (int cut = 0; cut <= bytes.length; cut++) {
+            framer = new RequestFramer();
+            List<Long> sizes = new ArrayList<>();
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            framer.feed(buffer, 0, cut, request -> sizes.add(request.requestBytes()));
+            framer.feed(buffer, cut, bytes.length, request -> sizes.add(request.requestBytes()));
+            assertEquals(expected, sizes, "cut at " + cut);
+        }
+        framer = new RequestFramer();
+        List<Long> sizes = new ArrayList<>();
+        for (byte b : bytes) {
+            // a new buffer each time, so the byte is always at index 0, as when the proxy reuses its buffer
+            framer.feed(ByteBuffer.wrap(new byte[] {b}), 0, 1, request -> sizes.add(request.requestBytes()));
+        }
+        assertEquals(expected, sizes);
+    }
+
+    @Test
+    void leavesBytesThatGetNoReplyOutOfTheNextRequestsSize() {
+        List<Long> sizes = new ArrayList<>();
+        byte[] bytes = "\r\n*0\r\n*-1\r\nPING\r\n".getBytes(StandardCharsets.US_ASCII);
+        framer.feed(ByteBuffer.wrap(bytes), 0, bytes.length, request -> sizes.add(request.requestBytes()));
+        assertEquals(List.of(6L), sizes);
     }
 
     @Test

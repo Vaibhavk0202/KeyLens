@@ -1,32 +1,181 @@
 # KeyLens
 
-KeyLens is a proxy that sits between an app and Redis. It will explain cache problems that
-Redis can't report itself, such as a key prefix that uses a lot of memory but rarely gets hits.
+KeyLens is a proxy that sits between an app and Redis and explains cache problems that Redis
+can't report itself. Redis counts hits and misses for the whole server. KeyLens counts them per
+key pattern, such as `user:{id}:profile`, so you can see which part of the cache isn't working.
 It is built in phases, and each one ends with a check you can run.
 
 | Phase | What it adds | Status |
 | --- | --- | --- |
 | 1 | A tiny Redis-compatible server, to learn RESP and the event loop | Done |
 | 2 | The pass-through proxy: forwards every byte unchanged and times every request | Done |
-| 3 | Per-prefix hit rates and latency, counted off the hot path | Next |
+| 3 | Hit rates and latency per key pattern, counted off the hot path, with a JSON API | Done |
+| 4 | Collectors: memory per pattern, evictions, and Redis's own `INFO`, `SLOWLOG` and `HOTKEYS` | Next |
 
 ## Build it
 
 You need Java 21 or newer. Gradle downloads itself through the wrapper.
 
 ```bash
-./gradlew test    # 85 tests; the 8 real-Redis ones are skipped where redis-server isn't installed
+./gradlew test    # 119 tests; the 11 real-Redis ones are skipped where redis-server isn't installed
 ./gradlew jar
 ```
 
-The jar does four things:
+The jar does five things:
 
 | Command | What it does |
 | --- | --- |
-| `java -jar build/libs/keylens.jar proxy` | The proxy: listens on 6390 and forwards to Redis on 6379 |
+| `java -jar build/libs/keylens.jar proxy` | The proxy: listens on 6390, forwards to Redis on 6379, serves its numbers on 9390 |
 | `java -jar build/libs/keylens.jar` | Phase 1's toy server, on 6380 |
 | `java -jar build/libs/keylens.jar cli` | A small redis-cli for machines without one, such as Windows |
 | `java -jar build/libs/keylens.jar bench` | Measures latency to the microsecond, which redis-benchmark can't |
+| `java -jar build/libs/keylens.jar workload` | Sends a scripted mix of reads and writes, and counts its own hits and misses |
+
+## Phase 3: hit rates per key pattern
+
+### Try it
+
+Start Redis and the proxy as in phase 2, then send the scripted workload through the proxy. It
+sends 20,000 reads and writes over five key patterns, and counts the hits and misses in the
+replies it gets back:
+
+```text
+java -jar build/libs/keylens.jar workload -p 6390
+Sent 21,536 requests to 127.0.0.1:6390: 1,536 to set up the keys, then 20,000 reads and writes (seed 1).
+Hand count, from the replies this client received:
+  pattern                    requests      reads       hits     misses  hit rate
+  user:{id}:profile             9,111      8,095      5,030      3,065     62.1%
+  session:{id}                  5,256      4,946      1,469      3,477     29.7%
+  product:{id}                  4,152      3,949      3,600        349     91.2%
+  config:feature-flags          1,978      1,976      1,976          0    100.0%
+  cart:{id}                     1,039          0          -          -         -
+```
+
+Then open <http://127.0.0.1:9390/> in a browser, or stop the proxy with Ctrl+C. The proxy knows
+nothing about the script, and finds the same numbers:
+
+```text
+Per key pattern. Latency is Redis's round trip, from the end of each request to the end of its reply:
+  pattern                            requests       hits     misses  hit rate    p50 ms    p99 ms    max ms
+  user:{id}:profile                     9,111      5,030      3,065     62.1%     0.152     2.638     4.358
+  session:{id}                          5,256      1,469      3,477     29.7%     0.146     5.014     5.014
+  product:{id}                          4,152      3,600        349     91.2%     0.143     2.474     4.358
+  config:feature-flags                  1,978      1,976          0    100.0%     0.142     2.638     4.358
+  cart:{id}                             1,039          -          -         -     0.142     4.096     4.358
+```
+
+The same numbers come as JSON, for scripts and dashboards:
+
+| URL | What it returns |
+| --- | --- |
+| `/` | The tables above, as plain text |
+| `/api/patterns` | Per key pattern: requests, reads, hits, misses, hit rate, errors, bytes in and out, latency |
+| `/api/commands` | Per command: replies, errors, and latency at p50, p90, p99, p99.9 and max |
+| `/api/overview` | Connections, requests counted and dropped, patterns tracked, connections no longer timed |
+
+```json
+{"pattern":"user:{id}:profile","requests":9111,"reads":8095,"hits":5030,"misses":3065,"hitRate":0.6214,
+ "errors":0,"requestBytes":407107,"replyBytes":220333,"latencyMs":{"p50":0.152,"p99":2.638,"max":4.358}}
+```
+
+Counters only grow, from the moment the proxy started. For a rate, or the hit rate of the last
+minute, take two readings and subtract, as Prometheus does. The API listens on `127.0.0.1:9390`;
+`--api host:port` moves it, `--api off` turns it off, and `--analytics off` stops the counting
+altogether, so the proxy only forwards and frames: that is how the benchmark below measures what
+counting costs. On localhost the API only answers requests addressed to localhost, so a web page
+you visit can't read it through DNS rebinding.
+
+### How it works
+
+1. **A record per reply, handed over without waiting.** When a reply is complete, the event loop
+   writes one 128-byte record: the command, the latency, the request and reply sizes, the reply's
+   type, length and nil count, and the first 64 bytes of the key. Records go to the analytics
+   thread through a ring buffer of 65,536 records (8 MB) with one writer, one reader and no locks.
+   Each side publishes its position with a release store and reads the other's with an acquire
+   load, and the two positions sit on different cache lines. When the ring is full, the record is
+   dropped and counted: a slow analytics thread costs accuracy, never latency.
+2. **The key rides along with its request.** Phase 2's queue of requests waiting for replies now
+   also keeps each request's key, in a ring of bytes, so the record written at reply time has it.
+   Nothing is allocated per request.
+3. **Patterns are made off the hot path.** The analytics thread splits each key at separators such
+   as `:` `/` `{` and `=`, and replaces each part that identifies one item with `{id}`: numbers,
+   UUIDs and hex hashes, email addresses, and long random tokens. Parts with a few digits, like `v2`
+   or `md5`, stay. So `user:1042:cart` becomes `user:{id}:cart` and `photo_20241206_1530.jpg`
+   becomes `photo_{id}_{id}.jpg`. A key cut off at 64 bytes ends in `*`. Each pattern gets a small
+   id; after 1,000 patterns, new ones count as `(other)`, so memory stays fixed however many keys
+   there are.
+4. **What counts as a miss depends on the command.** A nil reply for `GET`, `HGET` and other reads
+   of one value. An empty reply for `HGETALL`, `SMEMBERS`, `LRANGE` and other reads of a whole
+   collection, because Redis deletes empty collections. One miss per nil item for `MGET` and
+   `HMGET`. Errors are counted on their own, and writes are neither hits nor misses. A command with
+   several keys counts under its first key's pattern.
+5. **Numbers on demand, complete.** All counters change under one lock, which the analytics thread
+   takes once per batch of records. A snapshot takes the same lock and first counts every record
+   published so far. The event loop publishes a record before it forwards the reply, so a snapshot
+   includes every reply the app has already received.
+
+### Checked: the proxy's count matches the client's own
+
+Phase 3 is done when the hit rates per pattern match a hand count of a scripted workload. The
+workload above is that hand count: it tallies hits and misses from the replies it receives. With
+20,000 requests through the proxy to Redis 7.0.15, the proxy's requests, reads, hits and misses
+match the workload's for every pattern, to the request. The tests check it three ways:
+
+- `RealRedisTest` runs the workload against real Redis and compares every count. It also checks
+  counts worked out by hand for `GET`, `MGET`, `HGET`, `HMGET`, `HGETALL`, `LRANGE`, `SMEMBERS`,
+  `ZSCORE` and a `WRONGTYPE` error, in RESP2 and in RESP3, where nil is `_`.
+- `ProxyServerTest` runs the workload against phase 1's toy server, so it runs anywhere Java does.
+- `AnalyticsTest` writes records straight into the ring to check each rule, the `(other)` limit and
+  dropped records. `KeyPatternsTest` checks 31 keys and their patterns, and `RecordRingTest`
+  passes 3 million records between two threads and checks every field of every one.
+
+### What the analytics cost
+
+Nothing measurable on the hot path. `./scripts/proxy-bench.sh` now takes turns between three
+targets: Redis directly, the proxy with `--analytics off`, and the proxy as it normally runs. The
+median of 5 runs on the same shared 4-core cloud container as phase 2:
+
+| Test | Direct to Redis | Proxy, analytics off | Proxy, analytics on | Proxy's cost | Analytics' part |
+| --- | --- | --- | --- | --- | --- |
+| GET latency p50, 1 client | 37 µs | 82 µs | 87 µs | +50 µs | +5 µs |
+| GET latency p99, 1 client | 73 µs | 144 µs | 159 µs | +86 µs | +15 µs |
+| GET latency p99.9, 1 client | 139 µs | 276 µs | 310 µs | +171 µs | +35 µs |
+| SET latency p50, 1 client | 35 µs | 81 µs | 75 µs | +40 µs | -6 µs |
+| SET latency p99, 1 client | 69 µs | 152 µs | 137 µs | +68 µs | -15 µs |
+| GET latency p50, 50 clients | 255 µs | 831 µs | 783 µs | +528 µs | -48 µs |
+| GET latency p99, 50 clients | 567 µs | 1631 µs | 1559 µs | +992 µs | -72 µs |
+| GET throughput, 50 clients | 101,585/s | 58,500/s | 61,050/s | -40% | +4% |
+| SET throughput, 50 clients | 118,708/s | 59,214/s | 51,754/s | -56% | -13% |
+| GET throughput, 50 clients, pipeline 16 | 1,449,275/s | 841,751/s | 931,099/s | -36% | +11% |
+| SET throughput, 50 clients, pipeline 16 | 1,524,390/s | 931,099/s | 788,644/s | -48% | -15% |
+
+- **The last column goes both ways,** from 15% slower to 11% faster, so whatever the analytics
+  cost is smaller than this machine's swings from run to run.
+- **CPU time shows it more precisely.** Reading each thread's CPU time from `/proc` while
+  redis-benchmark ran with pipelining, three times each way: the event loop spent 1.08 to 1.20 µs
+  per request with analytics on, and 1.08 to 1.52 µs with it off. Handing over a record is a few
+  stores and a 64-byte copy, too little to see in these numbers. The counting costs the analytics
+  thread 0.2 µs per request on its own core, about 18% of that core at 900,000 requests a second.
+  Without pipelining it is 0.5 to 0.6 µs per request, because the thread wakes up for smaller
+  batches.
+- **Nothing was lost.** The analytics thread counted all 12,540,025 requests in the benchmark and
+  dropped none.
+
+### Design choices worth explaining in an interview
+
+- **Why a ring buffer and not a queue?** A `BlockingQueue` allocates a node per request and takes
+  a lock on both sides. The ring is one array allocated at startup, the writer never waits, and
+  each side reads the other's position only when it runs out of room it already knows about.
+- **Why drop records instead of waiting?** The proxy's first job is forwarding. If counting could
+  slow requests down, the tool would cause the problems it is meant to find. Dropped records are
+  counted and shown, so you know when the numbers are partial.
+- **Why make patterns on the other thread?** Classifying every byte of every key on the event loop
+  would add latency to every request. On the analytics thread it only matters if that thread falls
+  behind, and with a ring of 65,536 records it has slack.
+- **Why keep the two positions on separate cache lines?** If they shared a 64-byte line, every
+  write by one core would invalidate the other core's copy ("false sharing"), slowing both threads.
+- **Why counters that only grow?** A reader can't catch them half reset, and any window, such as
+  the last minute or the last hour, is two readings subtracted.
 
 ## Phase 2: the proxy
 
@@ -51,10 +200,10 @@ OK
 ```
 
 While traffic flows, the proxy prints a line every 10 seconds. Press Ctrl+C to stop it and see
-each command's round trip to Redis:
+each command's round trip to Redis (phase 3 adds a table per key pattern above this one):
 
 ```text
-Redis round trip per command, from the end of each request to the end of its reply:
+Per command:
   command               replies    p50 ms    p99 ms    max ms   errors
   GET                   300,002     0.520     1.450     3.293        0
   SET                   300,001     0.618     1.483     4.686        0
@@ -273,9 +422,11 @@ jar runs on Windows, though:
 ```powershell
 .\gradlew.bat test
 .\gradlew.bat jar
-java -jar build\libs\keylens.jar                                      # window 1: the toy server
+java -jar build\libs\keylens.jar                                     # window 1: the toy server
 java -jar build\libs\keylens.jar proxy --upstream 127.0.0.1:6380     # window 2: the proxy in front of it
-java -jar build\libs\keylens.jar cli -p 6390                         # window 3: a client
+java -jar build\libs\keylens.jar workload -p 6390                    # window 3: scripted traffic, with its own count
+start http://127.0.0.1:9390/                                         # the proxy's count, in your browser
+java -jar build\libs\keylens.jar cli -p 6390                         # or type commands yourself
 ```
 
 For a real Redis, the scripts and `redis-benchmark`, set up WSL (Ubuntu running inside Windows)
@@ -300,30 +451,41 @@ much slower. VS Code can open the folder with its WSL extension: run `code .` in
 
 ```text
 src/main/java/keylens/
-  Main.java                    command-line entry point: proxy, toy server, cli or bench
-  proxy/ProxyServer.java       the proxy's event loop: accepts apps, opens their Redis connections
-  proxy/ProxySession.java      one app connection and its Redis connection: buffers, framing, timing
-  proxy/InFlight.java          FIFO of requests waiting for replies
-  proxy/CommandTable.java      command names to small ids, with no String per request
-  proxy/ProxyStats.java        counts and latency histograms per command
-  proxy/PassThroughReason.java why a connection stopped being timed
-  proxy/ProxyMain.java         the proxy's command-line options
-  resp/RequestFramer.java      finds where each request ends, without copying it
-  resp/ReplyFramer.java        finds where each reply ends, RESP2 and RESP3
-  resp/RespParser.java         phase 1's incremental request parser
-  resp/ReplyWriter.java        phase 1's buffered reply encoder
-  server/EventLoopServer.java  phase 1's single-threaded NIO server
-  toy/ToyRedis.java            phase 1's commands and keyspace
-  toy/RandomKeySet.java        set with O(1) random pick, for sampling keys that have a TTL
-  cli/Cli.java                 redis-cli stand-in
-  bench/LatencyBench.java      microsecond latency measurement
-src/test/java/keylens/         unit tests, socket-level tests, and RealRedisTest
-scripts/                       try-proxy.sh, proxy-bench.sh, try-it.sh and bench.sh
+  Main.java                          command-line entry point: proxy, toy server, cli, bench or workload
+  proxy/ProxyServer.java             the proxy's event loop: accepts apps, opens their Redis connections
+  proxy/ProxySession.java            one app connection and its Redis connection: buffers, framing, records
+  proxy/InFlight.java                FIFO of requests waiting for replies, with each request's key
+  proxy/ProxyMain.java               the proxy's command-line options
+  analytics/RecordRing.java          lock-free ring buffer from the event loop to the analytics thread
+  analytics/RequestRecord.java       the layout of one 128-byte record
+  analytics/Analytics.java           the analytics thread: counts per key pattern and per command
+  analytics/KeyPatterns.java         turns keys into patterns: user:1042 becomes user:{id}
+  analytics/PatternTable.java        patterns to small ids, up to a limit
+  analytics/CommandTable.java        command names to small ids, with no String per request
+  analytics/CommandKinds.java        which argument is the key, and how each read shows a miss
+  analytics/ConnectionCounters.java  connections opened, push messages, connections no longer timed
+  analytics/Snapshot.java            all the numbers at one moment
+  analytics/Report.java              prints a snapshot as tables
+  analytics/PassThroughReason.java   why a connection stopped being timed
+  api/StatsApi.java                  the HTTP API
+  api/JsonWriter.java                a small JSON writer, so the API needs no library
+  resp/RequestFramer.java            finds where each request ends, without copying it
+  resp/ReplyFramer.java              finds where each reply ends, RESP2 and RESP3
+  resp/RespParser.java               phase 1's incremental request parser
+  resp/ReplyWriter.java              phase 1's buffered reply encoder
+  server/EventLoopServer.java        phase 1's single-threaded NIO server
+  toy/ToyRedis.java                  phase 1's commands and keyspace
+  toy/RandomKeySet.java              set with O(1) random pick, for sampling keys that have a TTL
+  cli/Cli.java                       redis-cli stand-in
+  bench/LatencyBench.java            microsecond latency measurement
+  bench/Workload.java                scripted traffic that counts its own hits and misses
+src/test/java/keylens/               unit tests, socket-level tests, and RealRedisTest
+scripts/                             try-proxy.sh, proxy-bench.sh, try-it.sh and bench.sh
 ```
 
-## Next: phase 3
+## Next: phase 4
 
-Per-prefix stats. The event loop hands a small record per request to an analytics thread through a
-ring buffer, never waiting on it. That thread normalizes key prefixes (`user:1042:cart` becomes
-`user:{id}:cart`) and counts hits, misses and latency per prefix, with a small JSON API to read
-them. Done when per-prefix hit rates match a hand count on a scripted workload.
+Collectors. A memory sampler estimates memory per key pattern from `MEMORY USAGE` on a sample of
+keys, an eviction listener catches keys Redis evicts or expires, and a poller reads Redis's own
+`INFO`, `SLOWLOG` and `HOTKEYS`. Done when sampled memory per pattern is within 10% of a full
+`MEMORY USAGE` scan on a test dataset.
