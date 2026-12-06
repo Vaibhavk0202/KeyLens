@@ -1,4 +1,4 @@
-package keylens.proxy;
+package keylens.analytics;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -36,6 +36,17 @@ class CommandTableTest {
         assertEquals(CommandTable.OTHER, table.idOf("ONE-TOO-MANY"));
         assertEquals(7, table.idOf("cmd7"), "names already in the table still have their ids");
         assertEquals("(other)", table.name(CommandTable.OTHER));
+    }
+
+    @Test
+    void knowsWhichArgumentIsTheKey() {
+        assertEquals(1, table.keyArgument(table.idOf("GET")));
+        assertEquals(1, table.keyArgument(table.idOf("hset")));
+        assertEquals(0, table.keyArgument(table.idOf("PING")));
+        assertEquals(0, table.keyArgument(table.idOf("EVAL")), "EVAL's keys come after the script");
+        assertEquals(2, table.keyArgument(table.idOf("OBJECT")), "OBJECT ENCODING key");
+        assertEquals(1, table.keyArgument(table.idOf("JSON.GET")), "commands it doesn't know have their key first");
+        assertEquals(0, table.keyArgument(CommandTable.OTHER));
     }
 
     @Test

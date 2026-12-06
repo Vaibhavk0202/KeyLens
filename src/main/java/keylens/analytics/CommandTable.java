@@ -1,4 +1,4 @@
-package keylens.proxy;
+package keylens.analytics;
 
 import java.nio.charset.StandardCharsets;
 
@@ -7,20 +7,25 @@ import java.nio.charset.StandardCharsets;
  * String for every request. Names are matched ignoring ASCII case. After {@value #MAX_COMMANDS}
  * distinct names, or for names that don't look like a command, everything else counts as
  * {@link #OTHER}, which keeps the table's memory fixed whatever clients send.
+ *
+ * <p>Only the event loop adds names. The analytics thread reads the name of an id only after
+ * finding that id in a record, and the ring publishes each record after the event loop wrote it,
+ * so the name is already visible: no locks needed.
  */
 public final class CommandTable {
 
     public static final int OTHER = 0;
-    static final int MAX_COMMANDS = 256;
+    public static final int MAX_COMMANDS = 256;
     private static final int MAX_NAME_LENGTH = 32;
 
     private final byte[][] names = new byte[MAX_COMMANDS][];
     private final String[] labels = new String[MAX_COMMANDS];
+    private final byte[] keyArguments = new byte[MAX_COMMANDS];
     private final int[] slots = new int[MAX_COMMANDS * 2]; // open addressing; 0 means empty
     private int size = 1;
 
     public CommandTable() {
-        labels[OTHER] = "(other)";
+        labels[OTHER] = "(other)"; // and no key argument: unknown requests don't create key patterns
     }
 
     /** The id of the name in {@code name[0..length)}, adding it if there is room. */
@@ -61,6 +66,11 @@ public final class CommandTable {
         return labels[id];
     }
 
+    /** Which argument is the command's key: 1 for most commands, 2 for a few such as OBJECT, 0 for none. */
+    public int keyArgument(int id) {
+        return keyArguments[id];
+    }
+
     /** One more than the highest id handed out so far. */
     public int size() {
         return size;
@@ -73,6 +83,7 @@ public final class CommandTable {
         int id = size++;
         names[id] = copy;
         labels[id] = new String(copy, StandardCharsets.US_ASCII);
+        keyArguments[id] = (byte) CommandKinds.keyArgument(labels[id]);
         slots[slot] = id;
         return id;
     }

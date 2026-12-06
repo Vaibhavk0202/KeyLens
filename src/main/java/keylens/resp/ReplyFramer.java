@@ -26,6 +26,7 @@ public final class ReplyFramer {
 
     private byte type;         // type byte of the value being read
     private boolean topValue;  // whether that value is the reply itself rather than a part of it
+    private long attributeEnd; // inside an attribute's pairs: the count of needed values where they end; else 0
     private long number;
     private int digits;
     private boolean negative;
@@ -35,6 +36,8 @@ public final class ReplyFramer {
     private byte replyType;
     private boolean replyIsNull;
     private long replySize;
+    private long replyLength;  // items in a top-level aggregate, or bytes in a top-level string
+    private long nilItems;     // nil values inside the reply
 
     /**
      * Scans the bytes in {@code buffer} from index {@code from} to {@code to} (exclusive), which
@@ -47,19 +50,34 @@ public final class ReplyFramer {
             switch (state) {
                 case TYPE -> {
                     byte b = buffer.get(i++);
-                    topValue = needed == 0;
-                    if (topValue) {
-                        replyType = b;
+                    if (needed == 0) { // a new reply
+                        topValue = true;
                         replyIsNull = false;
                         replySize = 0;
+                        replyLength = 0;
+                        nilItems = 0;
+                        attributeEnd = 0;
                         needed = 1;
+                    } else if (needed == attributeEnd) {
+                        // An attribute's pairs are done, and this is the value they describe. If the
+                        // attribute came first in the reply, this value is the reply.
+                        topValue = attributeEnd == 1;
+                        attributeEnd = 0;
+                    } else {
+                        topValue = false;
                     }
+                    if (topValue) replyType = b;
                     replySize++;
                     type = b;
                     switch (b) {
                         case '+', '-', ':', ',', '(', '#' -> state = State.LINE;
-                        case '_' -> {
-                            if (topValue) replyIsNull = true; // the RESP3 null
+                        case '_' -> { // the RESP3 null
+                            if (topValue) {
+                                replyIsNull = true;
+                                replyLength = -1;
+                            } else if (attributeEnd == 0) {
+                                nilItems++;
+                            }
                             state = State.LINE;
                         }
                         case '$', '!', '=', '*', '%', '~', '>', '|' -> {
@@ -117,7 +135,10 @@ public final class ReplyFramer {
         }
     }
 
-    /** The first byte of the reply just completed, such as '+', '$' or '*'. */
+    /**
+     * The first byte of the reply just completed, such as '+', '$' or '*'. For a reply that starts
+     * with RESP3 attributes, the first byte of the value they describe.
+     */
     public char type() {
         return (char) replyType;
     }
@@ -142,6 +163,19 @@ public final class ReplyFramer {
         return replySize;
     }
 
+    /**
+     * For a reply that is an array, set, map or push: how many items it has (pairs, for a map).
+     * For a string: its length in bytes. -1 for nil, and 0 for other types.
+     */
+    public long length() {
+        return replyLength;
+    }
+
+    /** How many nil values the reply contains, such as one per missing key in an MGET reply. */
+    public long nilItems() {
+        return nilItems;
+    }
+
     /** Stops framing for good: later bytes are ignored. Safe to call from {@link Listener#onReply}. */
     public void stop() {
         state = State.STOPPED;
@@ -163,6 +197,7 @@ public final class ReplyFramer {
             fail("bad length");
             return;
         }
+        if (topValue && type != '|') replyLength = n;
         switch (type) {
             case '$', '!', '=' -> {
                 if (n == -1) {
@@ -174,6 +209,7 @@ public final class ReplyFramer {
             }
             case '|' -> {
                 // Attributes come before the value they describe, so they add to it, not replace it.
+                if (attributeEnd == 0) attributeEnd = needed; // where its pairs end, unless inside another's
                 needed += 2 * Math.max(n, 0);
                 state = State.TYPE;
             }
@@ -189,7 +225,11 @@ public final class ReplyFramer {
     }
 
     private void nullValue(Listener listener) {
-        if (topValue) replyIsNull = true;
+        if (topValue) {
+            replyIsNull = true;
+        } else if (attributeEnd == 0) { // a nil in an attribute is not part of the reply
+            nilItems++;
+        }
         valueDone(listener);
     }
 

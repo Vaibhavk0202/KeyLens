@@ -1,4 +1,4 @@
-package keylens.proxy;
+package keylens.analytics;
 
 /**
  * Why a connection stopped matching replies to requests. Its bytes are still forwarded unchanged;
@@ -12,7 +12,7 @@ public enum PassThroughReason {
     BAD_REQUEST("a request that wasn't valid RESP"),
     BAD_REPLY("a reply that wasn't valid RESP"),
     UNEXPECTED_REPLY("a reply that no request asked for"),
-    TOO_MANY_IN_FLIGHT("over a million requests waiting for replies");
+    TOO_MANY_IN_FLIGHT("over a million requests, or 16 MB of their keys, waiting for replies");
 
     private final String description;
 

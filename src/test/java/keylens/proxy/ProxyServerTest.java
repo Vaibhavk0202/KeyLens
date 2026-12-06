@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -21,6 +22,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import keylens.analytics.PassThroughReason;
+import keylens.analytics.Snapshot;
+import keylens.bench.Workload;
 import keylens.server.EventLoopServer;
 import keylens.testing.Background;
 import keylens.testing.RawClient;
@@ -37,14 +41,12 @@ class ProxyServerTest {
     private final List<Thread> loops = new ArrayList<>();
     private EventLoopServer direct;
     private ProxyServer proxy;
-    private Thread proxyLoop;
 
     @BeforeEach
     void start() throws IOException {
         direct = toyServer();
         EventLoopServer behindProxy = toyServer();
         proxy = proxyTo(behindProxy.port());
-        proxyLoop = loops.get(loops.size() - 1);
     }
 
     @AfterEach
@@ -75,11 +77,16 @@ class ProxyServerTest {
                 assertEquals(toServer.call(words), toProxy.call(words), String.join(" ", command));
             }
         }
-        ProxyStats stats = stopProxy();
+        Snapshot stats = proxy.snapshot();
         assertEquals(commands.size(), stats.replies());
-        assertEquals(2, stats.replies("INCR"));
-        assertEquals(1, stats.errors("FLY"));
-        assertEquals(1, stats.errors("GET"), "the GET without a key");
+        assertEquals(2, stats.command("INCR").replies());
+        assertEquals(1, stats.command("FLY").errors());
+        assertEquals(1, stats.command("GET").errors(), "the GET without a key");
+        Snapshot.PatternRow greeting = stats.pattern("greeting");
+        assertEquals(4, greeting.requests(), "SET, GET, EXISTS and DEL, which count under their first key");
+        assertEquals(1, greeting.hits());
+        assertEquals(1, stats.pattern("missing").misses());
+        assertEquals(4, stats.pattern("(no key)").requests(), "PING, ECHO, CONFIG GET, and the GET without a key");
     }
 
     @Test
@@ -121,20 +128,23 @@ class ProxyServerTest {
                 assertEquals("$100000\r\n" + value + "\r\n", client.reply());
             }
         }
-        assertEquals(gets, stopProxy().replies("GET"));
+        assertEquals(gets, proxy.snapshot().command("GET").replies());
     }
 
     @Test
     void streamsRequestsFarBiggerThanItsBuffers() throws Exception {
-        String value = "*1\r\n$4\r\nPING\r\n".repeat(200_000); // 3 MB that looks like requests
+        String value = "*1\r\n$4\r\nPING\r\n".repeat(200_000); // 2.8 MB that looks like requests
         try (RawClient client = new RawClient(proxy.port())) {
             assertEquals("+OK\r\n", client.call("SET", "big", value));
             assertEquals("$" + value.length() + "\r\n" + value + "\r\n", client.call("GET", "big"));
         }
-        ProxyStats stats = stopProxy();
-        assertEquals(1, stats.replies("SET"));
-        assertEquals(1, stats.replies("GET"));
-        assertEquals(0, stats.replies("PING"), "the value's contents must not be framed as requests");
+        Snapshot stats = proxy.snapshot();
+        assertEquals(1, stats.command("SET").replies());
+        assertEquals(1, stats.command("GET").replies());
+        assertEquals(0, stats.command("PING").replies(), "the value's contents must not be framed as requests");
+        assertEquals(RawClient.encode(List.of("SET", "big", value)).length + RawClient.encode(List.of("GET", "big")).length,
+                stats.pattern("big").requestBytes(), "every byte of both requests");
+        assertEquals("+OK\r\n".length() + ("$" + value.length() + "\r\n" + value + "\r\n").length(), stats.pattern("big").replyBytes());
     }
 
     @Test
@@ -161,9 +171,26 @@ class ProxyServerTest {
         try (RawClient client = new RawClient(proxy.port())) {
             assertEquals("$4\r\n2000\r\n", client.call("GET", "counter"));
         }
-        ProxyStats stats = stopProxy();
-        assertEquals(clients * increments, stats.replies("INCR"));
+        Snapshot stats = proxy.snapshot();
+        assertEquals(clients * increments, stats.command("INCR").replies());
         assertEquals(clients + 1, stats.connectionsOpened());
+    }
+
+    @Test
+    void countsHitsAndMissesPerKeyPatternExactlyLikeTheClientDoes() throws Exception {
+        List<Workload.Tally> tallies = Workload.run("127.0.0.1", proxy.port(), 4_000, 11);
+        Snapshot stats = proxy.snapshot();
+        assertEquals(0, stats.recordsDropped());
+        for (Workload.Tally tally : tallies) {
+            Snapshot.PatternRow row = stats.pattern(tally.pattern());
+            assertEquals(List.of(tally.requests(), tally.reads(), tally.hits(), tally.misses()),
+                    List.of(row.requests(), row.reads(), row.hits(), row.misses()), tally.pattern() + ": requests, reads, hits, misses");
+        }
+        Map<String, Workload.Tally> byPattern = Workload.byPattern(tallies);
+        assertEquals(1.0, byPattern.get("config:feature-flags").hitRate(), "a key that is always there");
+        assertTrue(byPattern.get("user:{id}:profile").hitRate() > 0.55 && byPattern.get("user:{id}:profile").hitRate() < 0.7,
+                "1,000 of 1,600 users are stored");
+        assertEquals(0, byPattern.get("cart:{id}").reads(), "carts are only written");
     }
 
     @Test
@@ -189,7 +216,7 @@ class ProxyServerTest {
             assertEquals("-ERR Protocol error: expected '$', got ':'\r\n", client.reply());
             assertTrue(client.closedByPeer());
         }
-        assertEquals(1, stopProxy().passThroughConnections(PassThroughReason.BAD_REQUEST));
+        assertEquals(1, proxy.snapshot().passThrough(PassThroughReason.BAD_REQUEST));
     }
 
     @Test
@@ -225,13 +252,6 @@ class ProxyServerTest {
         servers.add(server);
         loops.add(Background.start("proxy", server::run));
         return server;
-    }
-
-    // Stops the proxy, so its stats can be read safely from this thread.
-    private ProxyStats stopProxy() throws InterruptedException {
-        proxy.close();
-        proxyLoop.join(5_000);
-        return proxy.stats();
     }
 
     private static int closedPort() throws IOException {
