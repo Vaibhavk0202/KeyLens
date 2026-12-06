@@ -1,16 +1,36 @@
 package keylens;
 
-import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.util.Arrays;
+import keylens.bench.LatencyBench;
+import keylens.cli.Cli;
+import keylens.proxy.ProxyMain;
 import keylens.server.EventLoopServer;
 import keylens.toy.ToyRedis;
 
-/** Starts the phase 1 toy Redis server. */
+/** Starts the phase 1 toy Redis server, or with "proxy" or "cli" first, the proxy or a small client. */
 public final class Main {
 
-    private static final String USAGE = "usage: java -jar keylens.jar [--port 6380] [--bind 127.0.0.1]";
+    private static final String USAGE = """
+            usage: java -jar keylens.jar [--port 6380] [--bind 127.0.0.1]                  start the toy server
+                   java -jar keylens.jar proxy [--port 6390] [--upstream 127.0.0.1:6379]  start the proxy
+                   java -jar keylens.jar cli [-h host] [-p port] [command ...]            talk to either
+                   java -jar keylens.jar bench [-h host] [-p port] [--clients 1]          measure latency""";
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws Exception {
+        String[] rest = args.length > 0 ? Arrays.copyOfRange(args, 1, args.length) : args;
+        if (args.length > 0 && args[0].equals("cli")) {
+            Cli.main(rest);
+            return;
+        }
+        if (args.length > 0 && args[0].equals("proxy")) {
+            ProxyMain.main(rest);
+            return;
+        }
+        if (args.length > 0 && args[0].equals("bench")) {
+            LatencyBench.main(rest);
+            return;
+        }
         int port = 6380;
         String bind = "127.0.0.1"; // localhost only by default, like Redis's protected mode
         for (int i = 0; i < args.length; i++) {
